@@ -1,0 +1,88 @@
+name: Publish signed SDK 0.26
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: sdk-0.26-production
+  cancel-in-progress: false
+env:
+  PRIVATE_REPO: jalmi-game-clr/z-hybridclr-sdk
+  SDK_COMMIT: cbd1bd67be732454326e08cd7afb8a0987a4fac7
+  SIGNER_SHA256: 93cb5c1534f1f37dc3c158662e7c90a82336b85e3a7cb7a2a81014518245c5ea
+  TAG: sdk-0.26
+jobs:
+  release:
+    if: github.repository == 'jalmi-game-clr/z-hybridclr-release' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    environment: sdk-production
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch approved commit from private repository
+        env:
+          GH_TOKEN: ${{ secrets.SDK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(gh api "repos/$PRIVATE_REPO" --jq .visibility)" = private
+          test "$(gh api "repos/$PRIVATE_REPO/commits/$SDK_COMMIT" --jq .sha)" = "$SDK_COMMIT"
+          mkdir src dist
+          gh api "repos/$PRIVATE_REPO/tarball/$SDK_COMMIT" > "$RUNNER_TEMP/sdk-source.tgz"
+          tar -xzf "$RUNNER_TEMP/sdk-source.tgz" --strip-components=1 -C src
+      - name: Check online build authorization and package approved files
+        env:
+          BUILD_SERIAL: ${{ secrets.ZHYBRID_BUILD_SERIAL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          serial=$(mktemp "$RUNNER_TEMP/serial.XXXXXXXX")
+          trap 'rm -f "$serial"' EXIT
+          printf '%s' "$BUILD_SERIAL" > "$serial"
+          unset BUILD_SERIAL
+          export ZHYBRID_SERIAL_FILE="$serial"
+          python3 -IB src/native/Z/libil2cpp/zhybrid/licensing/verify_build.py
+          python3 -c 'import json; assert json.load(open("src/upm/com.jalmi.z-hybridclr/package.json"))["version"] == "0.26.0"'
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=gnu \
+            -C src -cf - upm native native-revisions.json docs/install-guide-026.md | gzip -n > dist/Z-HybridCLR-0.26.tar.gz
+      - name: Sign the version and archive digest
+        env:
+          RELEASE_KEY: ${{ secrets.SDK_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/signing.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_KEY" > "$key"
+          unset RELEASE_KEY
+          openssl pkey -in "$key" -pubout -out dist/signer.pem
+          digest=$(sha256sum dist/Z-HybridCLR-0.26.tar.gz | cut -d' ' -f1)
+          printf '{"product":"Z-HybridCLR","sha256":"%s","version":"0.26"}\n' "$digest" > dist/release.json
+          openssl dgst -sha256 -sign "$key" -out dist/release.sig dist/release.json
+          python3 -IB src/verify.py dist/Z-HybridCLR-0.26.tar.gz dist/release.json dist/release.sig dist/signer.pem --version 0.26 --fingerprint "$SIGNER_SHA256"
+      - name: Stage, download, verify and publish private release
+        env:
+          GH_TOKEN: ${{ secrets.SDK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$PRIVATE_REPO" --jq .visibility)" = private
+          tag_object=$(gh api --paginate "repos/$PRIVATE_REPO/git/matching-refs/tags/$TAG" --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .object.sha")
+          if [[ -n "$tag_object" && "$tag_object" != "$SDK_COMMIT" ]]; then exit 1; fi
+          if ! gh release view "$TAG" -R "$PRIVATE_REPO" --json id >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$PRIVATE_REPO" --draft --target "$SDK_COMMIT" --title "Z-HybridCLR SDK 0.26" --notes-file src/docs/install-guide-026.md
+          fi
+          test "$(gh release view "$TAG" -R "$PRIVATE_REPO" --json targetCommitish --jq .targetCommitish)" = "$SDK_COMMIT"
+          draft=$(gh release view "$TAG" -R "$PRIVATE_REPO" --json isDraft --jq .isDraft)
+          if [[ "$draft" == true ]]; then
+            gh release upload "$TAG" dist/* -R "$PRIVATE_REPO" --clobber
+          fi
+          mkdir received
+          gh release download "$TAG" -R "$PRIVATE_REPO" --dir received
+          diff -qr dist received >/dev/null
+          python3 -IB src/verify.py received/Z-HybridCLR-0.26.tar.gz received/release.json received/release.sig received/signer.pem --version 0.26 --fingerprint "$SIGNER_SHA256"
+          if [[ "$draft" == true ]]; then
+            gh release edit "$TAG" -R "$PRIVATE_REPO" --draft=false
+          fi
+          test "$(gh release view "$TAG" -R "$PRIVATE_REPO" --json isDraft --jq .isDraft)" = false
+          test "$(gh api "repos/$PRIVATE_REPO/commits/$TAG" --jq .sha)" = "$SDK_COMMIT"
